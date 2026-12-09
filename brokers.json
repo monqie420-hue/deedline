@@ -1,0 +1,13 @@
+{
+  "brokers": [
+    {
+      "business_name": "Marina Horizons Realty",
+      "agent_name": "Amira",
+      "display_phone": "971561234567",
+      "broker_phone": "971561234567",
+      "min_budget_aed": 1000000,
+      "min_rent_monthly_aed": 8000,
+      "max_timeline_months": 6
+    }
+  ]
+}

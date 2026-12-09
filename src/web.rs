@@ -1,0 +1,130 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Query, State};
+use axum::routing::get;
+use axum::{Json, Router};
+
+use crate::engine;
+use crate::models::{Leads, TenantConfig};
+use crate::store;
+
+pub const VERIFY_TOKEN: &str = "vibe-demo-token";
+pub const STORE_PATH: &str = "data/leads.json";
+
+#[derive(Clone)]
+pub struct AppState {
+    pub leads: Arc<Mutex<Leads>>,
+    pub configs: Arc<HashMap<String, TenantConfig>>,
+}
+
+pub fn new_state(
+    configs: HashMap<String, TenantConfig>,
+    leads: Leads,
+) -> AppState {
+    AppState {
+        leads: Arc::new(Mutex::new(leads)),
+        configs: Arc::new(configs),
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/webhook", get(verify).post(receive))
+        .route("/health", get(|| async { "ok" }))
+        .with_state(state)
+}
+
+pub async fn run() {
+    let configs = store::load_configs("brokers.json");
+    if configs.is_empty() {
+        eprintln!("No broker configs found in brokers.json");
+        std::process::exit(1);
+    }
+    let leads = store::load_leads(STORE_PATH);
+    println!(
+        "Loaded {} broker config(s), {} stored lead(s)",
+        configs.len(),
+        leads.len()
+    );
+    for cfg in configs.values() {
+        println!(
+            "  broker +{} ({}, agent {})",
+            cfg.display_phone, cfg.business_name, cfg.agent_name
+        );
+    }
+    let router = build_router(new_state(configs, leads));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")
+        .await
+        .expect("failed to bind 127.0.0.1:8080");
+    println!("Listening on http://127.0.0.1:8080/webhook");
+    axum::serve(listener, router).await.unwrap();
+}
+
+async fn verify(Query(params): Query<HashMap<String, String>>) -> String {
+    if params.get("hub.mode").map(String::as_str) == Some("subscribe")
+        && params.get("hub.verify_token").map(String::as_str) == Some(VERIFY_TOKEN)
+    {
+        params.get("hub.challenge").cloned().unwrap_or_default()
+    } else {
+        "forbidden".to_string()
+    }
+}
+
+pub fn extract_messages(v: &serde_json::Value) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let Some(entries) = v["entry"].as_array() else {
+        return out;
+    };
+    for entry in entries {
+        let Some(changes) = entry["changes"].as_array() else {
+            continue;
+        };
+        for change in changes {
+            let value = &change["value"];
+            let Some(messages) = value["messages"].as_array() else {
+                continue;
+            };
+            let broker_phone = value["metadata"]["display_phone_number"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            for m in messages {
+                let Some(from) = m["from"].as_str() else {
+                    continue;
+                };
+                let text = m["text"]["body"]
+                    .as_str()
+                    .unwrap_or("[media message]")
+                    .to_string();
+                out.push((broker_phone.clone(), from.to_string(), text));
+            }
+        }
+    }
+    out
+}
+
+async fn receive(State(app): State<AppState>, Json(v): Json<serde_json::Value>) -> &'static str {
+    for (broker_phone, from, text) in extract_messages(&v) {
+        let Some(cfg) = app.configs.get(&broker_phone).cloned() else {
+            eprintln!("⚠️ Message for unknown broker number +{broker_phone}");
+            continue;
+        };
+        println!();
+        println!("← IN  lead=+{from} broker=+{broker_phone} text={text:?}");
+        let outs = {
+            let mut leads = app.leads.lock().unwrap();
+            let outs = engine::handle_inbound(&cfg, &mut leads, &from, &text);
+            store::save_leads(STORE_PATH, &leads);
+            outs
+        };
+        for o in outs {
+            if o.to_broker {
+                println!("📣 BROKER +{}:\n{}", o.to, o.body);
+            } else {
+                println!("→ OUT lead=+{} {:?}", o.to, o.body);
+            }
+        }
+    }
+    "EVENT_RECEIVED"
+}
