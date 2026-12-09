@@ -8,24 +8,43 @@ use axum::{Json, Router};
 use crate::engine;
 use crate::models::{Leads, TenantConfig};
 use crate::store;
+use crate::whatsapp::WhatsAppSender;
 
-pub const VERIFY_TOKEN: &str = "vibe-demo-token";
+pub const DEFAULT_VERIFY_TOKEN: &str = "vibe-demo-token";
 pub const STORE_PATH: &str = "data/leads.json";
 
 #[derive(Clone)]
 pub struct AppState {
     pub leads: Arc<Mutex<Leads>>,
     pub configs: Arc<HashMap<String, TenantConfig>>,
+    pub sender: Option<Arc<WhatsAppSender>>,
+    pub verify_token: Arc<String>,
 }
 
 pub fn new_state(
     configs: HashMap<String, TenantConfig>,
     leads: Leads,
+    sender: Option<Arc<WhatsAppSender>>,
 ) -> AppState {
+    let verify_token = std::env::var("WHATSAPP_VERIFY_TOKEN")
+        .unwrap_or_else(|_| DEFAULT_VERIFY_TOKEN.to_string());
     AppState {
         leads: Arc::new(Mutex::new(leads)),
         configs: Arc::new(configs),
+        sender,
+        verify_token: Arc::new(verify_token),
     }
+}
+
+pub fn sender_from_env() -> Option<Arc<WhatsAppSender>> {
+    let token = std::env::var("WHATSAPP_TOKEN").unwrap_or_default();
+    let phone_number_id = std::env::var("WHATSAPP_PHONE_NUMBER_ID").unwrap_or_default();
+    if token.is_empty() || phone_number_id.is_empty() {
+        println!("WHATSAPP_TOKEN / WHATSAPP_PHONE_NUMBER_ID not set — mock mode (outbound printed to stdout only)");
+        return None;
+    }
+    println!("WhatsApp Cloud API send enabled (phone_number_id {phone_number_id})");
+    Some(Arc::new(WhatsAppSender::new(token, phone_number_id)))
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -53,7 +72,8 @@ pub async fn run() {
             cfg.display_phone, cfg.business_name, cfg.agent_name
         );
     }
-    let router = build_router(new_state(configs, leads));
+    let sender = sender_from_env();
+    let router = build_router(new_state(configs, leads, sender));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")
         .await
         .expect("failed to bind 127.0.0.1:8080");
@@ -61,9 +81,12 @@ pub async fn run() {
     axum::serve(listener, router).await.unwrap();
 }
 
-async fn verify(Query(params): Query<HashMap<String, String>>) -> String {
+async fn verify(
+    State(app): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> String {
     if params.get("hub.mode").map(String::as_str) == Some("subscribe")
-        && params.get("hub.verify_token").map(String::as_str) == Some(VERIFY_TOKEN)
+        && params.get("hub.verify_token").map(String::as_str) == Some(app.verify_token.as_str())
     {
         params.get("hub.challenge").cloned().unwrap_or_default()
     } else {
@@ -123,6 +146,12 @@ async fn receive(State(app): State<AppState>, Json(v): Json<serde_json::Value>) 
                 println!("📣 BROKER +{}:\n{}", o.to, o.body);
             } else {
                 println!("→ OUT lead=+{} {:?}", o.to, o.body);
+            }
+            if let Some(sender) = &app.sender {
+                match sender.send_text(&o.to, &o.body).await {
+                    Ok(()) => println!("✓ sent to +{}", o.to),
+                    Err(e) => eprintln!("✗ send to +{} failed: {e}", o.to),
+                }
             }
         }
     }

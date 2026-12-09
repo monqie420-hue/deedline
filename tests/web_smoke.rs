@@ -15,7 +15,7 @@ fn state() -> AppState {
     };
     let mut configs = HashMap::new();
     configs.insert(cfg.display_phone.clone(), cfg);
-    web::new_state(configs, HashMap::new())
+    web::new_state(configs, HashMap::new(), None)
 }
 
 async fn exchange(port: u16, request: &str) -> String {
