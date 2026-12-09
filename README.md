@@ -61,19 +61,38 @@ JSON store (data/leads.json), one row per lead
 | Conversation engine, state machine, scoring, handoff | **Real** |
 | Webhook payload shape + verification handshake | **Real** (matches Meta's format) |
 | Multi-tenant config + lead persistence | **Real** (JSON file) |
-| WhatsApp send | **Mocked** — outputs print to stdout; swap `receive()`'s output loop for Meta `POST /{phone_number_id}/messages` calls |
+| WhatsApp send | **Real when env is set** — set `WHATSAPP_TOKEN` + `WHATSAPP_PHONE_NUMBER_ID` and every outbound message goes through the Cloud API (`src/whatsapp.rs`); without them the server runs in mock mode and prints to stdout |
 | NLP extraction | **Heuristic** — deterministic parsers for budget/timeline/intent/financing; swap the `parse_*` calls for one LLM extraction call in `handle_inbound` |
 | Follow-up scheduler | **Stubbed** — nurture leads are flagged and sent to the broker; wire a tokio interval task to emit day-3/day-14 messages |
 | Calendar | **Stubbed** — fixed slots; replace `parse_slot`/`offer_slots` with a calendar link |
+
+## Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `WHATSAPP_TOKEN` | Cloud API access token (temporary 24h for dev, system-user token for prod — never commit it) |
+| `WHATSAPP_PHONE_NUMBER_ID` | From WhatsApp → API Setup in the Meta app dashboard |
+| `WHATSAPP_VERIFY_TOKEN` | Webhook verification string Meta must echo (defaults to `vibe-demo-token`) |
+
+```bash
+export WHATSAPP_TOKEN=EAAG...
+export WHATSAPP_PHONE_NUMBER_ID=123456789012345
+cargo run --bin server
+```
+
+The WhatsApp test number can message only up to 5 pre-approved recipient
+numbers (add them in API Setup under "To"). Broker config lives in
+`brokers.json`; `display_phone` is the number leads message, `broker_phone`
+is where handoff notifications go.
 
 ## Wire-up checklist (production path)
 
 1. Meta developer app → WhatsApp product → business verification (1–2 weeks,
    start immediately).
-2. Add an HTTP client (e.g. `reqwest`) and implement the send-message call in
-   `src/web.rs` where outputs are currently printed.
+2. ~~Add an HTTP client and implement the send-message call~~ — done:
+   `src/whatsapp.rs`, enabled via `WHATSAPP_TOKEN` + `WHATSAPP_PHONE_NUMBER_ID`.
 3. Point the Meta webhook to `https://<host>/webhook` with
-   `hub.verify_token = vibe-demo-token` (change it in `src/web.rs`).
+   `hub.verify_token` matching `WHATSAPP_VERIFY_TOKEN`.
 4. Replace the heuristic `parse_*` functions with a single LLM extraction call
    (send conversation + current stage, get back structured fields). The state
    machine stays — only extraction changes.
