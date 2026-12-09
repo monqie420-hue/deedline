@@ -6,7 +6,8 @@ use axum::routing::get;
 use axum::{Json, Router};
 
 use crate::engine;
-use crate::models::{Leads, TenantConfig};
+use crate::llm::LLMExtractor;
+use crate::models::{Leads, Stage, TenantConfig};
 use crate::store;
 use crate::whatsapp::WhatsAppSender;
 
@@ -18,6 +19,7 @@ pub struct AppState {
     pub leads: Arc<Mutex<Leads>>,
     pub configs: Arc<HashMap<String, TenantConfig>>,
     pub sender: Option<Arc<WhatsAppSender>>,
+    pub llm: Option<Arc<LLMExtractor>>,
     pub verify_token: Arc<String>,
 }
 
@@ -25,6 +27,7 @@ pub fn new_state(
     configs: HashMap<String, TenantConfig>,
     leads: Leads,
     sender: Option<Arc<WhatsAppSender>>,
+    llm: Option<Arc<LLMExtractor>>,
 ) -> AppState {
     let verify_token = std::env::var("WHATSAPP_VERIFY_TOKEN")
         .unwrap_or_else(|_| DEFAULT_VERIFY_TOKEN.to_string());
@@ -32,8 +35,22 @@ pub fn new_state(
         leads: Arc::new(Mutex::new(leads)),
         configs: Arc::new(configs),
         sender,
+        llm,
         verify_token: Arc::new(verify_token),
     }
+}
+
+pub fn llm_from_env() -> Option<Arc<LLMExtractor>> {
+    let api_key = std::env::var("LLM_API_KEY").unwrap_or_default();
+    if api_key.is_empty() {
+        println!("LLM_API_KEY not set — using deterministic field parsers");
+        return None;
+    }
+    let api_base =
+        std::env::var("LLM_API_BASE").unwrap_or_else(|_| "https://api.mistral.ai/v1".to_string());
+    let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| "mistral-small-latest".to_string());
+    println!("LLM extraction enabled ({model} @ {api_base})");
+    Some(Arc::new(LLMExtractor::new(api_base, api_key, model)))
 }
 
 pub fn sender_from_env() -> Option<Arc<WhatsAppSender>> {
@@ -73,7 +90,8 @@ pub async fn run() {
         );
     }
     let sender = sender_from_env();
-    let router = build_router(new_state(configs, leads, sender));
+    let llm = llm_from_env();
+    let router = build_router(new_state(configs, leads, sender, llm));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")
         .await
         .expect("failed to bind 127.0.0.1:8080");
@@ -135,9 +153,27 @@ async fn receive(State(app): State<AppState>, Json(v): Json<serde_json::Value>) 
         };
         println!();
         println!("← IN  lead=+{from} broker=+{broker_phone} text={text:?}");
+        let mut hint = None;
+        if let Some(llm) = &app.llm {
+            let stage = {
+                let leads = app.leads.lock().unwrap();
+                leads
+                    .get(&engine::lead_key(&cfg, &from))
+                    .map(|l| l.stage)
+            };
+            if !matches!(stage, Some(Stage::HandedOff) | Some(Stage::Escalated)) {
+                let stage_name = stage
+                    .map(|s| format!("{s:?}"))
+                    .unwrap_or_else(|| "New".to_string());
+                match llm.extract(&stage_name, &text).await {
+                    Ok(u) => hint = Some(u),
+                    Err(e) => eprintln!("LLM extraction failed, falling back to heuristics: {e}"),
+                }
+            }
+        }
         let outs = {
             let mut leads = app.leads.lock().unwrap();
-            let outs = engine::handle_inbound(&cfg, &mut leads, &from, &text);
+            let outs = engine::handle_inbound(&cfg, &mut leads, &from, &text, hint.as_ref());
             store::save_leads(STORE_PATH, &leads);
             outs
         };

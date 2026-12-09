@@ -26,7 +26,7 @@ fn conversation(
     for msg in script {
         println!();
         println!("Lead  : {msg}");
-        let outs = engine::handle_inbound(cfg, leads, phone, msg);
+        let outs = engine::handle_inbound(cfg, leads, phone, msg, None);
         for o in outs {
             if o.to_broker {
                 println!();

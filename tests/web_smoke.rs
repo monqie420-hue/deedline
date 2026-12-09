@@ -15,7 +15,7 @@ fn state() -> AppState {
     };
     let mut configs = HashMap::new();
     configs.insert(cfg.display_phone.clone(), cfg);
-    web::new_state(configs, HashMap::new(), None)
+    web::new_state(configs, HashMap::new(), None, None)
 }
 
 async fn exchange(port: u16, request: &str) -> String {
@@ -110,7 +110,7 @@ fn lead_lifecycle_reaches_handoff() {
     ];
     let mut last_stage = None;
     for msg in script {
-        let outs = lead_agent::engine::handle_inbound(&cfg, &mut leads, "971500000000", msg);
+        let outs = lead_agent::engine::handle_inbound(&cfg, &mut leads, "971500000000", msg, None);
         assert!(!outs.is_empty(), "no reply to {msg:?}");
         last_stage = leads.values().next().map(|l: &Lead| l.stage);
     }
@@ -132,7 +132,13 @@ fn escalation_and_language_detection() {
         max_timeline_months: 6,
     };
     let mut leads = HashMap::new();
-    let outs = lead_agent::engine::handle_inbound(&cfg, &mut leads, "971509990011", "Здравствуйте, мне нужен живой менеджер");
+    let outs = lead_agent::engine::handle_inbound(
+        &cfg,
+        &mut leads,
+        "971509990011",
+        "Здравствуйте, мне нужен живой менеджер",
+        None,
+    );
     assert!(outs.iter().any(|o| o.to_broker));
     let lead = leads.values().next().unwrap();
     assert!(matches!(lead.stage, lead_agent::models::Stage::Escalated));

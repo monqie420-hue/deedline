@@ -62,7 +62,7 @@ JSON store (data/leads.json), one row per lead
 | Webhook payload shape + verification handshake | **Real** (matches Meta's format) |
 | Multi-tenant config + lead persistence | **Real** (JSON file) |
 | WhatsApp send | **Real when env is set** — set `WHATSAPP_TOKEN` + `WHATSAPP_PHONE_NUMBER_ID` and every outbound message goes through the Cloud API (`src/whatsapp.rs`); without them the server runs in mock mode and prints to stdout |
-| NLP extraction | **Heuristic** — deterministic parsers for budget/timeline/intent/financing; swap the `parse_*` calls for one LLM extraction call in `handle_inbound` |
+| NLP extraction | **LLM when env is set** — set `LLM_API_KEY` (optionally `LLM_API_BASE`, `LLM_MODEL`) and every message gets one structured-extraction call (`src/llm.rs`); without it, deterministic parsers handle common phrasings in EN/RU/AR. Multi-field messages skip ahead ("buy, 1.2m, JVC" jumps straight to the right question) |
 | Follow-up scheduler | **Stubbed** — nurture leads are flagged and sent to the broker; wire a tokio interval task to emit day-3/day-14 messages |
 | Calendar | **Stubbed** — fixed slots; replace `parse_slot`/`offer_slots` with a calendar link |
 
@@ -73,6 +73,9 @@ JSON store (data/leads.json), one row per lead
 | `WHATSAPP_TOKEN` | Cloud API access token (temporary 24h for dev, system-user token for prod — never commit it) |
 | `WHATSAPP_PHONE_NUMBER_ID` | From WhatsApp → API Setup in the Meta app dashboard |
 | `WHATSAPP_VERIFY_TOKEN` | Webhook verification string Meta must echo (defaults to `vibe-demo-token`) |
+| `LLM_API_KEY` | Optional. Enables LLM field extraction (any OpenAI-compatible /chat/completions endpoint) |
+| `LLM_API_BASE` | Defaults to `https://api.mistral.ai/v1` |
+| `LLM_MODEL` | Defaults to `mistral-small-latest` |
 
 ```bash
 export WHATSAPP_TOKEN=EAAG...

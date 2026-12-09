@@ -1,25 +1,33 @@
 use crate::lang;
+use crate::llm::LeadUpdate;
 use crate::models::{Financing, Intent, Lang, Lead, Leads, Outbound, Stage, TenantConfig};
+
+pub fn lead_key(cfg: &TenantConfig, from: &str) -> String {
+    format!("{}|{}", cfg.display_phone, from)
+}
 
 pub fn handle_inbound(
     cfg: &TenantConfig,
     leads: &mut Leads,
     from: &str,
     text: &str,
+    hint: Option<&LeadUpdate>,
 ) -> Vec<Outbound> {
-    let key = format!("{}|{}", cfg.display_phone, from);
+    let key = lead_key(cfg, from);
     let detected = lang::detect(text);
     let is_new = !leads.contains_key(&key);
     let lead = leads
         .entry(key)
         .or_insert_with(|| Lead::new(from, detected));
     if is_new {
-        lead.lang = detected;
+        lead.lang = hint.and_then(|h| h.lang).unwrap_or(detected);
     }
+    apply_hint(lead, hint);
 
     let mut out = Vec::new();
 
-    if !matches!(lead.stage, Stage::HandedOff | Stage::Escalated) && is_escalation(text) {
+    let wants_human = hint.map(|h| h.escalation).unwrap_or(false) || is_escalation(text);
+    if !matches!(lead.stage, Stage::HandedOff | Stage::Escalated) && wants_human {
         lead.stage = Stage::Escalated;
         let body = lang::escalated(lead.lang, &cfg.agent_name);
         out.push(Outbound {
@@ -27,13 +35,11 @@ pub fn handle_inbound(
             body,
             to_broker: false,
         });
-        out.push(broker_notify(
-            cfg,
-            lead,
-            "Lead asked for a human — take over now",
-        ));
+        out.push(broker_notify(cfg, lead, "Lead asked for a human — take over now"));
         return out;
     }
+
+    let mut just_nurtured = false;
 
     match lead.stage {
         Stage::New => {
@@ -45,116 +51,67 @@ pub fn handle_inbound(
                 to_broker: false,
             });
         }
-        Stage::Intent => match parse_intent(text) {
-            Some(intent) => {
-                lead.intent = Some(intent);
-                lead.misses = 0;
-                lead.stage = Stage::Budget;
-                let body = lang::ask_budget(lead.lang, lead.intent);
-                out.push(Outbound {
-                    to: from.to_string(),
-                    body,
-                    to_broker: false,
-                });
+        Stage::Intent => {
+            if lead.intent.is_none() {
+                lead.intent = parse_intent(text);
             }
-            None => miss(lead, &mut out, cfg),
-        },
-        Stage::Budget => match parse_budget(text) {
-            Some(budget) => {
-                lead.budget_aed = Some(budget);
-                lead.misses = 0;
-                lead.stage = Stage::Area;
-                let body = lang::ask_area(lead.lang);
-                out.push(Outbound {
-                    to: from.to_string(),
-                    body,
-                    to_broker: false,
-                });
-            }
-            None => miss(lead, &mut out, cfg),
-        },
-        Stage::Area => {
-            let area = clean(text);
-            if area.is_empty() {
+            if lead.intent.is_none() {
                 miss(lead, &mut out, cfg);
-            } else {
-                lead.area = Some(area);
-                lead.misses = 0;
-                lead.stage = Stage::Timeline;
-                let body = lang::ask_timeline(lead.lang);
-                out.push(Outbound {
-                    to: from.to_string(),
-                    body,
-                    to_broker: false,
-                });
+                return out;
             }
-        }
-        Stage::Timeline => match parse_timeline(text) {
-            Some(months) => {
-                lead.timeline_months = Some(months);
-                lead.misses = 0;
-                if months >= 24 {
-                    lead.stage = Stage::Nurture;
-                    let body = lang::nurture(lead.lang, &cfg.agent_name);
-                    out.push(Outbound {
-                        to: from.to_string(),
-                        body,
-                        to_broker: false,
-                    });
-                    out.push(broker_notify(
-                        cfg,
-                        lead,
-                        "Long-timeline lead — nurture sequence armed (day 3 / day 14)",
-                    ));
-                } else if lead.intent == Some(Intent::Rent) {
-                    lead.stage = Stage::Name;
-                    let body = lang::ask_name(lead.lang, &cfg.agent_name);
-                    out.push(Outbound {
-                        to: from.to_string(),
-                        body,
-                        to_broker: false,
-                    });
-                } else {
-                    lead.stage = Stage::Financing;
-                    let body = lang::ask_financing(lead.lang);
-                    out.push(Outbound {
-                        to: from.to_string(),
-                        body,
-                        to_broker: false,
-                    });
-                }
-            }
-            None => miss(lead, &mut out, cfg),
-        },
-        Stage::Financing => {
-            lead.financing = Some(parse_financing(text));
             lead.misses = 0;
-            lead.stage = Stage::Name;
-            let body = lang::ask_name(lead.lang, &cfg.agent_name);
-            out.push(Outbound {
-                to: from.to_string(),
-                body,
-                to_broker: false,
-            });
+        }
+        Stage::Budget => {
+            if lead.budget_aed.is_none() {
+                lead.budget_aed = parse_budget(text);
+            }
+            if lead.budget_aed.is_none() {
+                miss(lead, &mut out, cfg);
+                return out;
+            }
+            lead.misses = 0;
+        }
+        Stage::Area => {
+            if lead.area.is_none() {
+                lead.area = clean(text);
+            }
+            if lead.area.is_none() {
+                miss(lead, &mut out, cfg);
+                return out;
+            }
+            lead.misses = 0;
+        }
+        Stage::Timeline => {
+            if lead.timeline_months.is_none() {
+                lead.timeline_months = parse_timeline(text);
+            }
+            if lead.timeline_months.is_none() {
+                miss(lead, &mut out, cfg);
+                return out;
+            }
+            lead.misses = 0;
+        }
+        Stage::Financing => {
+            if lead.financing.is_none() {
+                lead.financing = Some(parse_financing(text));
+            }
+            lead.misses = 0;
         }
         Stage::Name => {
-            let name = first_word(text);
-            if name.is_empty() {
-                miss(lead, &mut out, cfg);
-            } else {
-                lead.name = Some(name);
-                lead.misses = 0;
-                lead.stage = Stage::Booking;
-                let body = lang::offer_slots(lead.lang, lead.name.as_deref().unwrap_or(""), &cfg.agent_name);
-                out.push(Outbound {
-                    to: from.to_string(),
-                    body,
-                    to_broker: false,
-                });
+            if lead.name.is_none() {
+                lead.name = first_word(text);
             }
+            if lead.name.is_none() {
+                miss(lead, &mut out, cfg);
+                return out;
+            }
+            lead.misses = 0;
         }
         Stage::Booking => {
-            let slot = parse_slot(text).unwrap_or_else(|| "today 6:00 PM".to_string());
+            let slot = hint
+                .and_then(|h| h.slot_hint.clone())
+                .or_else(|| parse_slot(text))
+                .unwrap_or_else(|| "today 6:00 PM".to_string());
             lead.viewing_slot = Some(slot);
             lead.misses = 0;
             lead.stage = Stage::HandedOff;
@@ -168,45 +125,28 @@ pub fn handle_inbound(
                 to_broker: false,
             });
             out.push(broker_notify(cfg, lead, "New qualified lead — viewing booked"));
+            return out;
         }
         Stage::Nurture => {
-            if let Some(months) = parse_timeline(text) {
-                lead.timeline_months = Some(months);
-                lead.misses = 0;
-                if months < 24 {
-                    if lead.intent == Some(Intent::Rent) {
-                        lead.stage = Stage::Name;
-                        let body = lang::ask_name(lead.lang, &cfg.agent_name);
-                        out.push(Outbound {
-                            to: from.to_string(),
-                            body,
-                            to_broker: false,
-                        });
-                    } else {
-                        lead.stage = Stage::Financing;
-                        let body = lang::ask_financing(lead.lang);
-                        out.push(Outbound {
-                            to: from.to_string(),
-                            body,
-                            to_broker: false,
-                        });
-                    }
-                } else {
-                    let body = lang::nurture(lead.lang, &cfg.agent_name);
+            let months = hint
+                .and_then(|h| h.timeline_months)
+                .or_else(|| parse_timeline(text));
+            match months {
+                Some(m) if m < 24 => {
+                    lead.timeline_months = Some(m);
+                    lead.misses = 0;
+                    lead.stage = Stage::Timeline;
+                }
+                _ => {
+                    let body = lang::nurture_more(lead.lang, &cfg.agent_name);
                     out.push(Outbound {
                         to: from.to_string(),
                         body,
                         to_broker: false,
                     });
+                    out.push(broker_notify(cfg, lead, "💬 Nurture lead follow-up"));
+                    return out;
                 }
-            } else {
-                let body = lang::nurture_more(lead.lang, &cfg.agent_name);
-                out.push(Outbound {
-                    to: from.to_string(),
-                    body,
-                    to_broker: false,
-                });
-                out.push(broker_notify(cfg, lead, "💬 Nurture lead follow-up"));
             }
         }
         Stage::HandedOff | Stage::Escalated => {
@@ -217,10 +157,85 @@ pub fn handle_inbound(
                 to_broker: false,
             });
             out.push(broker_notify(cfg, lead, &format!("💬 Follow-up from lead: “{text}”")));
+            return out;
         }
     }
 
+    skip_answered(lead);
+    if lead.stage == Stage::Nurture {
+        just_nurtured = true;
+    }
+
+    if just_nurtured {
+        let body = lang::nurture(lead.lang, &cfg.agent_name);
+        out.push(Outbound {
+            to: from.to_string(),
+            body,
+            to_broker: false,
+        });
+        out.push(broker_notify(
+            cfg,
+            lead,
+            "Long-timeline lead — nurture sequence armed (day 3 / day 14)",
+        ));
+    } else if !matches!(lead.stage, Stage::HandedOff | Stage::Escalated) {
+        let body = ask_for(lead.stage, lead.lang, cfg, lead);
+        out.push(Outbound {
+            to: from.to_string(),
+            body,
+            to_broker: false,
+        });
+    }
+
     out
+}
+
+fn apply_hint(lead: &mut Lead, hint: Option<&LeadUpdate>) {
+    let Some(h) = hint else { return };
+    if lead.intent.is_none() {
+        lead.intent = h.intent;
+    }
+    if lead.budget_aed.is_none() {
+        lead.budget_aed = h.budget_aed;
+    }
+    if lead.area.is_none() {
+        lead.area = h.area.clone();
+    }
+    if lead.timeline_months.is_none() {
+        lead.timeline_months = h.timeline_months;
+    }
+    if lead.financing.is_none() {
+        lead.financing = h.financing;
+    }
+    if lead.name.is_none() {
+        lead.name = h.name.clone().map(|n| n.chars().take(30).collect());
+    }
+}
+
+fn skip_answered(lead: &mut Lead) {
+    loop {
+        match lead.stage {
+            Stage::Intent if lead.intent.is_some() => lead.stage = Stage::Budget,
+            Stage::Budget if lead.budget_aed.is_some() => lead.stage = Stage::Area,
+            Stage::Area if lead.area.is_some() => lead.stage = Stage::Timeline,
+            Stage::Timeline => {
+                if let Some(m) = lead.timeline_months {
+                    if m >= 24 {
+                        lead.stage = Stage::Nurture;
+                    } else if lead.intent == Some(Intent::Rent) {
+                        lead.stage = Stage::Name;
+                    } else {
+                        lead.stage = Stage::Financing;
+                    }
+                } else {
+                    break;
+                }
+            }
+            Stage::Financing if lead.financing.is_some() => lead.stage = Stage::Name,
+            Stage::Name if lead.name.is_some() => lead.stage = Stage::Booking,
+            _ => break,
+        }
+    }
 }
 
 fn miss(lead: &mut Lead, out: &mut Vec<Outbound>, cfg: &TenantConfig) {
@@ -256,6 +271,9 @@ fn ask_for(stage: Stage, l: Lang, cfg: &TenantConfig, lead: &Lead) -> String {
         Stage::Timeline => lang::ask_timeline(l),
         Stage::Financing => lang::ask_financing(l),
         Stage::Name => lang::ask_name(l, &cfg.agent_name),
+        Stage::Booking => {
+            lang::offer_slots(l, lead.name.as_deref().unwrap_or(""), &cfg.agent_name)
+        }
         _ => lang::greeting(l, &cfg.business_name, &cfg.agent_name),
     }
 }
@@ -382,10 +400,7 @@ pub fn parse_financing(text: &str) -> Financing {
         || t.contains("تمويل")
     {
         Financing::Mortgage
-    } else if t.contains("cash")
-        || t.contains("налич")
-        || t.contains("نقد")
-    {
+    } else if t.contains("cash") || t.contains("налич") || t.contains("نقد") {
         Financing::Cash
     } else {
         Financing::Unspecified
@@ -430,20 +445,19 @@ fn is_escalation(text: &str) -> bool {
         || t.contains("اتصل بي")
 }
 
-fn clean(text: &str) -> String {
+fn clean(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    let mut s: String = trimmed.chars().take(60).collect();
-    if s.is_empty() {
-        s = trimmed.to_string();
+    if trimmed.is_empty() {
+        return None;
     }
-    s
+    let s: String = trimmed.chars().take(60).collect();
+    Some(s)
 }
 
-fn first_word(text: &str) -> String {
+fn first_word(text: &str) -> Option<String> {
     text.split_whitespace()
         .next()
         .map(|w| w.chars().take(30).collect())
-        .unwrap_or_default()
 }
 
 fn badge(cfg: &TenantConfig, lead: &Lead) -> &'static str {
